@@ -1,0 +1,5 @@
+.env
+venv/
+archived_code/
+.idea/
+/arcived_code/
