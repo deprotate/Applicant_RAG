@@ -25,7 +25,7 @@ class SimpleVectorDB:
             api_key=os.getenv("QDRANT_API_KEY"),
         )
 
-    async def init_collection(self, vector_size: int = 1536):
+    async def init_collection(self, vector_size: int = 1024):
         """Создает коллекцию и ИНДЕКСЫ"""
 
         # 1. Создаем коллекцию

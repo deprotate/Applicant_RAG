@@ -1,102 +1,113 @@
 import asyncio
-from langchain_openai import ChatOpenAI, OpenAIEmbeddings
-print('imp')
-from langchain_core.prompts import PromptTemplate
-from langchain_core.output_parsers import StrOutputParser
-print('imp')
-from simple_db import SimpleVectorDB
-from config import settings
-print('imp')
+import torch
+from dotenv import load_dotenv
 
-class SimpleRAG:
+# Локальные эмбеддинги
+from langchain_huggingface import HuggingFaceEmbeddings
+
+# Локальная LLM (Ollama)
+from langchain_ollama import ChatOllama
+
+from simple_db import SimpleVectorDB
+
+load_dotenv()
+
+
+class SmartRAG:
     def __init__(self):
         self.db = SimpleVectorDB()
 
-        # Эмбеддинги
-        self.embeddings = OpenAIEmbeddings(
-            openai_api_key=settings.openai_api_key,
-            openai_api_base=settings.openai_api_base,
-            model=settings.embeddings_name,
+        # === 1. Эмбеддинги (E5-large на GPU) ===
+        if torch.cuda.is_available():
+            device = "cuda"
+            print(f"🤖 RAG: Эмбеддинги на GPU ({torch.cuda.get_device_name(0)})")
+        else:
+            device = "cpu"
+            print("⚠️ RAG: GPU не найден, эмбеддинги на CPU")
+
+
+
+        model_kwargs = {
+            "device": device,
+            "trust_remote_code": True,
+            # Включаем FP16 для экономии памяти видеокарты
+            "model_kwargs": {"dtype": torch.float16},
+        }
+
+        encode_kwargs = {
+            "normalize_embeddings": True,
+            "batch_size": 32,  # 64 может быть многовато для 4ГБ VRAM при загрузке модели, 32 безопаснее
+        }
+
+        print("⏳ Загрузка модели эмбеддингов (E5-large)...")
+        self.embeddings = HuggingFaceEmbeddings(
+            model_name="intfloat/multilingual-e5-large",
+            model_kwargs=model_kwargs,
+            encode_kwargs=encode_kwargs,
+            cache_folder="D:/AI_models/postupai",
         )
 
-        # 1. Быстрая модель (для переписывания запроса)
-        self.llm_fast = ChatOpenAI(
-            openai_api_key=settings.openai_api_key,
-            openai_api_base=settings.openai_api_base,
-            model_name="gpt-4o-mini-ca",  # Или gpt-3.5-turbo-ca
+        # === 2. LLM (Локальная Ollama) ===
+        # Qwen 2.5 14B - отлично знает русский и влезает в твои 64GB RAM
+        print("⏳ Подключение к локальной Ollama (qwen2.5:14b)...")
+        self.llm = ChatOllama(
+            model="qwen2.5:14b",
             temperature=0,
+            base_url="http://localhost:11434",  # Стандартный порт Ollama
+            #num_ctx=8192 # Увеличиваем контекст до 8к токенов (по дефолту 2к)
+            num_ctx=8192,
+        )
+        print("✅ Ollama подключена.")
+
+    async def ask(self, query: str):
+        # E5 требует 1024
+        await self.db.init_collection(vector_size=1024)
+
+        print(f"\n❓ Вопрос: {query}")
+
+        # 1. Поиск
+        query_with_prefix = f"query: {query}"
+        vector = await self.embeddings.aembed_query(query_with_prefix)
+
+        # Берем 5 кусков, чтобы не перегрузить локальную модель слишком сильно
+        results = await self.db.search(vector, k=5)
+
+        if not results:
+            return "Информации в базе знаний не найдено."
+
+        # 2. Контекст
+        context_parts = []
+        print("\n🔍 Найденные источники (Топ-3):")
+        for i, res in enumerate(results):
+            if i < 3:
+                print(
+                    f"[{i+1}] Score: {res.score:.3f} | {res.payload.get('chunk_type')}"
+                )
+            context_parts.append(res.payload["page_content"])
+
+        context_str = "\n\n".join(context_parts)
+
+        # 3. Промпт
+        system_prompt = (
+            "Ты — умный помощник приемной комиссии МФТИ. "
+            "Отвечай на вопросы абитуриентов, используя ТОЛЬКО предоставленный контекст.\n"
+            "Контекст содержит таблицы в формате Markdown.\n"
+            "Если в ячейке таблицы пусто — значит льготы нет.\n"
+            "Не выдумывай информацию. Если ответа нет в тексте, так и скажи."
         )
 
-        # 2. Умная модель (для RAG ответов)
-        self.llm_smart = ChatOpenAI(
-            openai_api_key=settings.openai_api_key,
-            openai_api_base=settings.openai_api_base,
-            model_name="gpt-5-ca",
-            temperature=0.3,
+        messages = [
+            ("system", system_prompt),
+            ("human", f"Контекст:\n{context_str}\n\nВопрос: {query}"),
+        ]
+
+        print(
+            f"⏳ Генерация ответа (Local Qwen)... [Контекст: {len(context_str)} симв.]"
         )
 
-        # Промпт для улучшения запроса
-        self.rewrite_prompt = PromptTemplate.from_template(
-            "Перепиши запрос абитуриента, чтобы он стал четким и понятным для поиска по документам.\n"
-            "Убери лишние слова, исправь опечатки. Оставь только суть.\n"
-            "Запрос: {query}\n"
-            "Чистый запрос:"
-        )
-
-    async def rewrite_query(self, raw_query: str) -> str:
-        """Предпроцессинг вопроса дешевой моделью"""
-        chain = self.rewrite_prompt | self.llm_fast | StrOutputParser()
-        clean = await chain.ainvoke({"query": raw_query})
-        return clean.strip()
-
-    async def ask(self, raw_query: str):
-        await self.db.init_collection()
-
-        # Шаг 0: Чистим запрос быстрой моделью
-        clean_query = await self.rewrite_query(raw_query)
-        print(f"🔧 Original: '{raw_query}' -> Clean: '{clean_query}'")
-
-        # Шаг 1: Векторизуем чистый запрос
-        query_vector = await self.embeddings.aembed_query(clean_query)
-
-        # Шаг 2: Ищем (с учетом фильтра is_active, который внутри db.search)
-        search_results = await self.db.search(query_vector, k=3)
-
-        if not search_results:
-
-            return "К сожалению, актуальной информации не найдено."
-
-        # Шаг 3: Собираем контекст
-        context_str = "\n\n".join(
-            [
-                f"[Документ {r.payload.get('year')}]: {r.payload.get('page_content')}"
-                for r in search_results
-            ]
-        )
-
-        # Шаг 4: Генерируем ответ умной моделью
-        prompt = (
-            f"Ты - эксперт приемной комиссии. Используй контекст для ответа.\n"
-            f"Контекст:\n{context_str}\n\n"
-            f"Вопрос: {raw_query}\n"  # Отвечаем на исходный вопрос пользователя
-            f"Ответ:"
-        )
-
-        response = await self.llm_smart.ainvoke(prompt)
-        return response.content
-
-
-# --- ТЕСТ ---
-if __name__ == "__main__":
-
-    async def test_rag():
-        rag = SimpleRAG()
-
-        # Запрос с опечаткой и водой, чтобы проверить препроцессинг
-        question = "ну кароче скока балов нада на физтех чтобы взяли?"
-        print(f"User: {question}\n")
-
-        answer = await rag.ask(question)
-        print(f"\nAI: {answer}")
-
-    asyncio.run(test_rag())
+        try:
+            # У Ollama хорошая поддержка async в langchain
+            response = await self.llm.ainvoke(messages)
+            return response.content
+        except Exception as e:
+            return f"❌ Ошибка генерации: {e}"
