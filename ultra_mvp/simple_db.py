@@ -11,6 +11,8 @@ from qdrant_client.models import (
     MatchValue,
     MatchAny,
     PayloadSchemaType,
+    SparseVectorParams,
+    Modifier
 )
 from dotenv import load_dotenv
 
@@ -18,7 +20,7 @@ load_dotenv()
 
 
 class SimpleVectorDB:
-    def __init__(self, collection_name: str = "mvp_test"):
+    def __init__(self, collection_name: str = "mvp_hybrid"):
         self.collection_name = collection_name
         self.client = AsyncQdrantClient(
             url=os.getenv("QDRANT_URL"),
@@ -26,17 +28,24 @@ class SimpleVectorDB:
         )
 
     async def init_collection(self, vector_size: int = 1024):
-        """Создает коллекцию и ИНДЕКСЫ"""
-
-        # 1. Создаем коллекцию
         if not await self.client.collection_exists(self.collection_name):
+            print(f"⚙️ Создаю гибридную коллекцию {self.collection_name}...")
             await self.client.create_collection(
                 collection_name=self.collection_name,
-                vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
+                # 1. Плотный вектор (Dense - E5)
+                vectors_config={
+                    "text-dense": VectorParams(
+                        size=vector_size, distance=Distance.COSINE
+                    )
+                },
+                # 2. Разреженный вектор (Sparse - BM25/SPLADE)
+                sparse_vectors_config={
+                    "text-sparse": SparseVectorParams(
+                        modifier=Modifier.IDF,
+                    )
+                },
             )
-            print(f"✅ Коллекция {self.collection_name} создана.")
-        else:
-            print(f"👌 Коллекция {self.collection_name} уже есть.")
+            print("✅ Гибридная коллекция создана.")
 
         # 2. СОЗДАЕМ ИНДЕКСЫ (Это обязательно для фильтрации!)
         # Создаем индекс для is_active (тип Bool)

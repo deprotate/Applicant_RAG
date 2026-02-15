@@ -1,13 +1,20 @@
+import os
+import sys
+
+# === НАСТРОЙКИ СКАЧИВАНИЯ (Строго в начале!) ===
+# Отключаем симлинки, чтобы на Windows не требовались права админа
+os.environ["HF_HUB_DISABLE_SYMLINKS"] = "1"
+# Указываем папку
+os.environ["HF_HOME"] = "D:/AI_models/postupai"
+
 import uuid
 import asyncio
 import torch
-from typing import List
+from fastembed import SparseTextEmbedding
 from qdrant_client.models import PointStruct
 from simple_db import SimpleVectorDB
 from text_utils import HTMLProcessor, ContextAwareChunker
 from dotenv import load_dotenv
-
-# Новые импорты для локальной модели
 from langchain_huggingface import HuggingFaceEmbeddings
 
 load_dotenv()
@@ -19,41 +26,38 @@ class SmartIngestor:
         self.processor = HTMLProcessor()
         self.chunker = ContextAwareChunker()
 
-        # === НАСТРОЙКА ЛОКАЛЬНОЙ МОДЕЛИ ===
-        # Проверяем, есть ли CUDA (твоя RTX 2050)
+        # === 1. DENSE (E5) на GPU ===
+        # Для инджеста (загрузки) можно использовать GPU смело,
+        # так как в этот момент Ollama не работает и память свободна.
         if torch.cuda.is_available():
             device = "cuda"
+            print(
+                f"🖥️ Ingestor: Использую GPU ({torch.cuda.get_device_name(0)}) для скорости."
+            )
         else:
-            raise Exception("No GPU available")
+            device = "cpu"
+            print("🖥️ Ingestor: GPU не найден, использую CPU.")
 
-        model_kwargs = {"device": device, "trust_remote_code": True, "model_kwargs": {"dtype": torch.float16}}
-
-        encode_kwargs = {
-            "normalize_embeddings": True,
-            "batch_size": 64,
-        }
-
+        print("⏳ Загрузка/Проверка модели Dense (E5-large)...")
         self.embeddings = HuggingFaceEmbeddings(
             model_name="intfloat/multilingual-e5-large",
-            model_kwargs=model_kwargs,
-            encode_kwargs=encode_kwargs,
-            cache_folder="D:/AI_models/postupai",
+            model_kwargs={"device": device},
+            encode_kwargs={"normalize_embeddings": True, "batch_size": 32},
+            # cache_folder берется из HF_HOME автоматически
         )
 
-
-        print(
-            "⏳ Загрузка модели intfloat/multilingual-e5-large (это может занять время в первый раз)..."
+        # === 2. SPARSE (BM25) ===
+        print("⏳ Загрузка/Проверка модели Sparse (BM25)...")
+        # FastEmbed качает файлы. Если висит тут - значит качает ~200Мб
+        self.sparse_model = SparseTextEmbedding(
+            model_name="Qdrant/bm25",
+            threads=1,  # 1 поток надежнее для скачивания/инициализации
+            cache_dir=os.environ["HF_HOME"],
         )
-
-        print("✅ Модель загружена в VRAM.")
+        print("✅ Модели загружены успешно.")
 
     async def ingest_html_file(self, file_path: str, metadata: dict):
-        """
-        Полный цикл загрузки: Чтение -> Парсинг -> Чанкинг -> Векторизация (E5) -> Qdrant
-        """
         print(f"\n📄 Обработка файла: {file_path}")
-
-        # 1. Читаем файл
         try:
             with open(file_path, "r", encoding="utf-8") as f:
                 html_content = f.read()
@@ -61,77 +65,84 @@ class SmartIngestor:
             print(f"❌ Ошибка: Файл {file_path} не найден!")
             return
 
-        # 2. Архив старых версий
-        print("   -> Очистка старых версий в БД...")
-        await self.db.archive_old_docs(metadata["university"], metadata["doc_type"])
-
-        # 3. Парсинг и Нарезка
-        print("   -> Парсинг HTML и нарезка на фрагменты...")
+        # Парсинг
+        print("   -> Парсинг HTML...")
         raw_chunks = self.processor.parse_document(html_content)
 
-        # Формируем глобальный контекст
+        # Чанкинг
         global_ctx = f"{metadata['university']} {metadata['year']}. {metadata['title']}"
         rag_docs = self.chunker.chunk_document(raw_chunks, global_context=global_ctx)
 
         count = len(rag_docs)
+        print(f"🧩 Создано {count} фрагментов. Генерация векторов...")
+
         if count == 0:
-            print("⚠️ Внимание: Документ пуст после обработки.")
+            print("⚠️ Документ пуст.")
             return
 
-        print(f"🧩 Создано {count} фрагментов. Готовлюсь к векторизации...")
+        # Подготовка текстов
+        texts = [doc["page_content"] for doc in rag_docs]
+        texts_for_dense = [f"passage: {t}" for t in texts]
 
-        # 4. ПОДГОТОВКА К E5 (ВАЖНО!)
-        # Модели E5 требуют префикс "passage: " для документов.
-        # Мы добавляем его только для вычисления вектора, но в БД сохраняем чистый текст.
-        texts_to_embed = [f"passage: {doc['page_content']}" for doc in rag_docs]
-
-        # 5. ПАКЕТНАЯ ВЕКТОРИЗАЦИЯ
+        # ГЕНЕРАЦИЯ (Батчами)
         try:
-            vectors = await self.embeddings.aembed_documents(texts_to_embed)
-            print(f"⚡ Эмбеддинги получены: {len(vectors)} шт.")
+            print("   -> Dense векторы (GPU)...")
+            dense_vectors = await self.embeddings.aembed_documents(texts_for_dense)
+
+            print("   -> Sparse векторы (CPU)...")
+            # FastEmbed работает быстро, но синхронно
+            sparse_vectors = list(self.sparse_model.embed(texts))
         except Exception as e:
-            print(f"❌ Ошибка при векторизации: {e}")
+            print(f"❌ Ошибка генерации векторов: {e}")
             return
 
-        # 6. Сборка точек
+        # Сборка
         points = []
-        for i, (doc, vector) in enumerate(zip(rag_docs, vectors)):
+        for i, (doc, dense, sparse) in enumerate(
+            zip(rag_docs, dense_vectors, sparse_vectors)
+        ):
             payload = metadata.copy()
             payload["is_active"] = True
-            payload["page_content"] = doc[
-                "page_content"
-            ]
+            payload["page_content"] = doc["page_content"]
             payload["chunk_type"] = doc["metadata"]["type"]
-            payload["chunk_index"] = i
 
             points.append(
-                PointStruct(id=str(uuid.uuid4()), vector=vector, payload=payload)
+                PointStruct(
+                    id=str(uuid.uuid4()),
+                    vector={"text-dense": dense, "text-sparse": sparse.as_object()},
+                    payload=payload,
+                )
             )
 
-        # 7. Загрузка
-        print(f"   -> Загрузка в Qdrant ({len(points)} точек)...")
+        # Загрузка
+        print(f"   -> Отправка в Qdrant ({len(points)} шт)...")
         await self.db.upload_points(points)
-        print(f"✅ УСПЕХ: Файл загружен и проиндексирован.")
+        print(f"✅ Готово: {file_path}")
 
 
 # --- ЗАПУСК ---
 if __name__ == "__main__":
 
     async def manual_test():
+        # Инициализируем БД
         db = SimpleVectorDB()
-        await db.init_collection(vector_size=1024)  # E5-large использует 1024!
+        await db.init_collection(vector_size=1024)
 
         ingestor = SmartIngestor(db)
 
-        # Пример загрузки
+        # Загрузка (раскомментируй нужный файл)
         await ingestor.ingest_html_file(
             "places.html",
             {
                 "university": "MIPT",
                 "doc_type": "places",
                 "year": 2026,
-                "title": "Места",
+                "title": "Бюджетные места",
             },
         )
+        # await ingestor.ingest_html_file(
+        #     "olympiads.html",
+        #     {"university": "MIPT", "doc_type": "olympiads", "year": 2026, "title": "Льготы Олимпиад"}
+        # )
 
     asyncio.run(manual_test())
