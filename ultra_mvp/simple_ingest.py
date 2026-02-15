@@ -1,11 +1,8 @@
 import os
-import sys
 
-# === НАСТРОЙКИ СКАЧИВАНИЯ (Строго в начале!) ===
-# Отключаем симлинки, чтобы на Windows не требовались права админа
-os.environ["HF_HUB_DISABLE_SYMLINKS"] = "1"
-# Указываем папку
+# Настройки окружения (как было)
 os.environ["HF_HOME"] = "D:/AI_models/postupai"
+os.environ["HF_HUB_DISABLE_SYMLINKS"] = "1"
 
 import uuid
 import asyncio
@@ -26,77 +23,78 @@ class SmartIngestor:
         self.processor = HTMLProcessor()
         self.chunker = ContextAwareChunker()
 
-        # === 1. DENSE (E5) на GPU ===
-        # Для инджеста (загрузки) можно использовать GPU смело,
-        # так как в этот момент Ollama не работает и память свободна.
-        if torch.cuda.is_available():
-            device = "cuda"
-            print(
-                f"🖥️ Ingestor: Использую GPU ({torch.cuda.get_device_name(0)}) для скорости."
-            )
-        else:
-            device = "cpu"
-            print("🖥️ Ingestor: GPU не найден, использую CPU.")
+        device = "cuda"  # Инджест на CPU (чтобы не забивать VRAM)
+        print(f"🖥️ Ingestor Device: {device.upper()}")
 
-        print("⏳ Загрузка/Проверка модели Dense (E5-large)...")
         self.embeddings = HuggingFaceEmbeddings(
             model_name="intfloat/multilingual-e5-large",
             model_kwargs={"device": device},
             encode_kwargs={"normalize_embeddings": True, "batch_size": 32},
-            # cache_folder берется из HF_HOME автоматически
         )
 
-        # === 2. SPARSE (BM25) ===
-        print("⏳ Загрузка/Проверка модели Sparse (BM25)...")
-        # FastEmbed качает файлы. Если висит тут - значит качает ~200Мб
+        print("⏳ Загрузка модели Sparse (BM25)...")
         self.sparse_model = SparseTextEmbedding(
-            model_name="Qdrant/bm25",
-            threads=1,  # 1 поток надежнее для скачивания/инициализации
-            cache_dir=os.environ["HF_HOME"],
+            model_name="Qdrant/bm25", threads=4, cache_dir=os.environ["HF_HOME"]
         )
-        print("✅ Модели загружены успешно.")
+
+    def _read_file_content(self, file_path: str) -> str:
+        """Пытается прочитать файл в разных кодировках."""
+        encodings_to_try = ["utf-8", "windows-1251", "cp1251"]
+
+        for enc in encodings_to_try:
+            try:
+                with open(file_path, "r", encoding=enc) as f:
+                    return f.read()
+            except UnicodeDecodeError:
+                print("Это не ютф")
+                continue
+
+        # Если ничего не подошло, читаем с заменой битых символов на
+        print(
+            f"⚠️ Внимание: Не удалось определить кодировку {file_path}, читаю с потерями..."
+        )
+        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
 
     async def ingest_html_file(self, file_path: str, metadata: dict):
-        print(f"\n📄 Обработка файла: {file_path}")
+        """
+        metadata ОБЯЗАНА содержать:
+        - 'url': Ссылка на страницу вуза (https://pk.mipt.ru/...)
+        - 'title': Название документа
+        - 'university': ВУЗ
+        - 'year': Год
+        """
+        if "url" not in metadata:
+            print(f"❌ Ошибка: Нет URL в метаданных для {file_path}")
+            return
+
+        print(f"\n📄 Обработка: {file_path} -> {metadata['url']}")
+
         try:
-            with open(file_path, "r", encoding="utf-8") as f:
-                html_content = f.read()
+            html_content = self._read_file_content(file_path)
         except FileNotFoundError:
-            print(f"❌ Ошибка: Файл {file_path} не найден!")
+            print(f"❌ Файл не найден: {file_path}")
             return
 
         # Парсинг
-        print("   -> Парсинг HTML...")
         raw_chunks = self.processor.parse_document(html_content)
 
-        # Чанкинг
-        global_ctx = f"{metadata['university']} {metadata['year']}. {metadata['title']}"
+        # Добавляем в контекст название документа, чтобы LLM понимала, откуда инфа
+        global_ctx = f"Документ: {metadata['title']} ({metadata['year']})"
         rag_docs = self.chunker.chunk_document(raw_chunks, global_context=global_ctx)
 
         count = len(rag_docs)
-        print(f"🧩 Создано {count} фрагментов. Генерация векторов...")
-
         if count == 0:
-            print("⚠️ Документ пуст.")
+            print("⚠️ Пустой документ.")
             return
 
-        # Подготовка текстов
+        # Векторизация
         texts = [doc["page_content"] for doc in rag_docs]
         texts_for_dense = [f"passage: {t}" for t in texts]
 
-        # ГЕНЕРАЦИЯ (Батчами)
-        try:
-            print("   -> Dense векторы (GPU)...")
-            dense_vectors = await self.embeddings.aembed_documents(texts_for_dense)
+        dense_vectors = await self.embeddings.aembed_documents(texts_for_dense)
+        sparse_vectors = list(self.sparse_model.embed(texts))
 
-            print("   -> Sparse векторы (CPU)...")
-            # FastEmbed работает быстро, но синхронно
-            sparse_vectors = list(self.sparse_model.embed(texts))
-        except Exception as e:
-            print(f"❌ Ошибка генерации векторов: {e}")
-            return
-
-        # Сборка
         points = []
         for i, (doc, dense, sparse) in enumerate(
             zip(rag_docs, dense_vectors, sparse_vectors)
@@ -105,6 +103,9 @@ class SmartIngestor:
             payload["is_active"] = True
             payload["page_content"] = doc["page_content"]
             payload["chunk_type"] = doc["metadata"]["type"]
+            # Сохраняем URL прямо в чанк
+            payload["url"] = metadata["url"]
+            payload["title"] = metadata["title"]
 
             points.append(
                 PointStruct(
@@ -114,35 +115,5 @@ class SmartIngestor:
                 )
             )
 
-        # Загрузка
-        print(f"   -> Отправка в Qdrant ({len(points)} шт)...")
         await self.db.upload_points(points)
-        print(f"✅ Готово: {file_path}")
-
-
-# --- ЗАПУСК ---
-if __name__ == "__main__":
-
-    async def manual_test():
-        # Инициализируем БД
-        db = SimpleVectorDB()
-        await db.init_collection(vector_size=1024)
-
-        ingestor = SmartIngestor(db)
-
-        # Загрузка (раскомментируй нужный файл)
-        await ingestor.ingest_html_file(
-            "places.html",
-            {
-                "university": "MIPT",
-                "doc_type": "places",
-                "year": 2026,
-                "title": "Бюджетные места",
-            },
-        )
-        # await ingestor.ingest_html_file(
-        #     "olympiads.html",
-        #     {"university": "MIPT", "doc_type": "olympiads", "year": 2026, "title": "Льготы Олимпиад"}
-        # )
-
-    asyncio.run(manual_test())
+        print(f"✅ Загружено {len(points)} чанков: {metadata['title']}")

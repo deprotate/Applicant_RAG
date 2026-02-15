@@ -14,20 +14,31 @@ from ultra_mvp.config import settings
 #         "Решение и ответ:"
 #     ),
 # )
-#
-# lc_client_gpt5 = LC_OpenAI(
-#     openai_api_key=settings.openai_api_key,
-#     openai_api_base=settings.openai_api_base,
-#     model_name="gpt-5-ca",
-# )
-# rewriter: RunnableSequence = rewrite_prompt | lc_client_gpt5
-# # question = 'Производная f(x) = sin(x^22) * cos(x^22)'
-# question = """
-# Перескажи этот текст:
-# ов — сына и зятя Филиппа II. Портик входа в театр был единственным местом, где царь оказался вне кольца телохранителей. За Филиппом II шли его родственники — сын Александр и зять Александр, а лишь затем телохранители. Павсаний, совершив убийство, уже не имел пути назад и побежал вперёд. Родственники царя не предприняли никакой попытки остановить убийцу. В своей статье, посвящённой убийству Филиппа II, историк приводит аргументы о заинтересованности Александра Молосского в смерти македонского царя, что делает его одним из «подозреваемых». Также историк подчёркивал, что смерть убийцы была необходимой для организаторов заговора. Учитывая высокие должности, которые впоследствии получили убийцы Павсания Леоннат и Пердикка при Александре Македонском, участие наследника престола в организации убийства, по мнению историка, является весьма вероятным"""
-# response = rewriter.invoke({"raw_query": question}).content.strip()
-#
-# print(response)
+rewrite_prompt = PromptTemplate(
+    input_variables=["raw_query"],
+    template=(
+        "Ты — ассистент в RAG системе, который формулирует пользовательские запросы "
+        "для точного поиска по техническим документам вуза.\n\n"
+        "Перепиши этот запрос, сохрани смысл, убери «воду» и исправь опечатки:\n"
+
+        "«{raw_query}»\n\n"
+        "Готовый очищенный запрос:"
+    ),
+)
+
+from prompt import prompt
+lc_client_gpt5 = LC_OpenAI(
+    openai_api_key=settings.openai_api_key,
+    openai_api_base=settings.openai_api_base,
+    model_name="gpt-5-ca",
+    temperature=0.0,
+)
+rewriter: RunnableSequence = rewrite_prompt | lc_client_gpt5
+# question = 'Производная f(x) = sin(x^22) * cos(x^22)'
+question = f"Бви на ФПМИ как"
+response = rewriter.invoke({"raw_query": question}).content.strip()
+
+print(response)
 
 
 # lc_client_gpt5 = LC_OpenAI(
@@ -39,32 +50,32 @@ from ultra_mvp.config import settings
 
 
 
-import os
-from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_core.messages import HumanMessage
-
-# Вставьте свой Google API ключ сюда
-os.environ["GOOGLE_API_KEY"] = "AIzaSyBZ5RBJmGNkn_JoSC_qeQZkFe7qOibS3Qs"  # замените на реальный ключ
-
-# Инициализируем модель (gemini-1.5-flash — быстрая и дешёвая для теста)
-llm = ChatGoogleGenerativeAI(
-    model="gemini-2.0-flash",  # или "gemini-1.5-pro", "gemini-pro"
-    temperature=0.7,
-    max_tokens=512,
-)
+# import os
+# from langchain_google_genai import ChatGoogleGenerativeAI
+# from langchain_core.messages import HumanMessage
+#
+# # Вставьте свой Google API ключ сюда
+# os.environ["GOOGLE_API_KEY"] = "AIzaSyBZ5RBJmGNkn_JoSC_qeQZkFe7qOibS3Qs"  # замените на реальный ключ
+#
+# # Инициализируем модель (gemini-1.5-flash — быстрая и дешёвая для теста)
+# llm = ChatGoogleGenerativeAI(
+#     model="gemini-2.0-flash",  # или "gemini-1.5-pro", "gemini-pro"
+#     temperature=0.7,
+#     max_tokens=512,
+# )
 # client = genai.Client(api_key="AIzaSyBZ5RBJmGNkn_JoSC_qeQZkFe7qOibS3Qs")
 # for model in client.models.list():
 #     print(f"Model ID: {model.name}")
-message = HumanMessage(content="Привет! Скажи кратко, какая сегодня дата и работает ли API.")
-
-try:
-    response = llm.invoke([message])
-    print("Ответ от Gemini:")
-    print(response.content)
-    print("\nAPI работает успешно!")
-except Exception as e:
-    print("Ошибка при запросе к Gemini API:")
-    print(e)
-
+# message = HumanMessage(content="Привет! Скажи кратко, какая сегодня дата и работает ли API.")
 #
+# try:
+#     response = llm.invoke([message])
+#     print("Ответ от Gemini:")
+#     print(response.content)
+#     print("\nAPI работает успешно!")
+# except Exception as e:
+#     print("Ошибка при запросе к Gemini API:")
+#     print(e)
+#
+# #
 

@@ -3,97 +3,62 @@ import asyncio
 import torch
 from dotenv import load_dotenv
 
-# --- НАСТРОЙКА ОКРУЖЕНИЯ ДО ИМПОРТОВ ---
-# 1. Задаем папку для кэша глобально (чтобы не передавать в каждый класс)
 os.environ["HF_HOME"] = "D:/AI_models/postupai"
-# 2. Отключаем симлинки (лечит ошибку WinError 1314)
 os.environ["HF_HUB_DISABLE_SYMLINKS"] = "1"
-# 3. Отключаем предупреждения токенизаторов
-os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
-# Локальные эмбеддинги
 from langchain_huggingface import HuggingFaceEmbeddings
-
-# Qdrant
 from qdrant_client.models import Prefetch, FusionQuery, Fusion
-
-# Локальная LLM (Ollama)
 from langchain_ollama import ChatOllama
-
-# Реранкер
 from sentence_transformers import CrossEncoder
-
-# Sparse (BM25)
 from fastembed import SparseTextEmbedding
 
 from simple_db import SimpleVectorDB
 
 load_dotenv()
 
-
+from prompt import prompt
 class SmartRAG:
     def __init__(self):
         self.db = SimpleVectorDB()
 
-        # === ЖЕЛЕЗО: СТРАТЕГИЯ CPU + GPU ===
-        # Retrieval (Поиск) -> CPU (стабильно, памяти много)
-        # Generation (Ollama) -> GPU (быстро)
+        # Retrieval на CPU
         retrieval_device = "cpu"
-        print(f"🤖 RAG Retrieval Device: {retrieval_device.upper()}")
 
-        # === 1. DENSE (E5) ===
-        print("⏳ Загрузка E5-large (CPU)...")
+        print(f"🤖 RAG Retrieval: {retrieval_device.upper()} | Gen: GPU (Ollama)")
+
         self.embeddings = HuggingFaceEmbeddings(
             model_name="intfloat/multilingual-e5-large",
-            model_kwargs={"device": retrieval_device},  # Строго CPU
-            encode_kwargs={"normalize_embeddings": True, "batch_size": 32},
+            model_kwargs={"device": retrieval_device},
+            encode_kwargs={"normalize_embeddings": True},
         )
 
-        # === 2. SPARSE (BM25) ===
-        print("⏳ Загрузка Sparse (BM25)...")
-        # FastEmbed сам скачает модель в папку по умолчанию или можно задать cache_dir
         self.sparse_model = SparseTextEmbedding(
-            model_name="Qdrant/bm25",
-            threads=4,  # На CPU можно дать больше потоков
-            cache_dir=os.environ["HF_HOME"],  # Явно указываем ту же папку
+            model_name="Qdrant/bm25", threads=4, cache_dir=os.environ["HF_HOME"]
         )
 
-        # === 3. RERANKER ===
-        print("⏳ Загрузка Reranker (CPU)...")
-        # ИСПРАВЛЕНИЕ: Убрали automodel_args с cache_dir, используем глобальную переменную
         self.reranker = CrossEncoder(
             "BAAI/bge-reranker-v2-m3",
             device=retrieval_device,
             trust_remote_code=True,
         )
 
-        # === 4. LLM (Ollama) ===
-        print("⏳ Подключение Ollama...")
+        # Ollama
         self.llm = ChatOllama(
             model="qwen2.5:14b",
             temperature=0,
             base_url="http://localhost:11434",
             num_ctx=8192,
         )
-        print("✅ RAG готов.")
 
     async def ask(self, query: str):
-        # Инициализация коллекции
         await self.db.init_collection(vector_size=1024)
-
         print(f"\n❓ Вопрос: {query}")
 
-        # --- ШАГ 1: Векторы запроса ---
-        # Dense
+        # 1. Hybrid Search
         dense_vec = await self.embeddings.aembed_query(f"query: {query}")
-
-        # Sparse
-        # list(...) возвращает [SparseVector], берем первый
         sparse_vec = list(self.sparse_model.embed([query]))[0].as_object()
 
-        # --- ШАГ 2: Гибридный поиск (Fusion) ---
-        limit = 50  # Берем топ-50
-
+        limit = 50  # Берем больше для разнообразия
         results = await self.db.client.query_points(
             collection_name=self.db.collection_name,
             prefetch=[
@@ -106,40 +71,61 @@ class SmartRAG:
         )
 
         initial_points = results.points
-
         if not initial_points:
             return "Информации не найдено."
 
-        # --- ШАГ 3: Переранжирование (Reranking) ---
-        print(f"📊 Кандидатов для реранкинга: {len(initial_points)}")
+        # === ДЕДУПЛИКАЦИЯ КОНТЕНТА ===
+        # Если чанки дублируются (одна таблица разбита на части или загружена дважды),
+        # это нормально, но для реранкера лучше убрать полные дубли.
+        unique_points = []
+        seen_hashes = set()
+        for pt in initial_points:
+            # Считаем хеш от текста
+            h = hash(pt.payload["page_content"])
+            if h not in seen_hashes:
+                unique_points.append(pt)
+                seen_hashes.add(h)
 
-        passages = [pt.payload["page_content"] for pt in initial_points]
-
-        # Reranker возвращает список словарей
+        # 2. Reranking
+        print(f"📊 Реранкинг {len(unique_points)} кандидатов...")
+        passages = [pt.payload["page_content"] for pt in unique_points]
         ranks = self.reranker.rank(query, passages, return_documents=False, top_k=5)
 
+        # 3. Сборка контекста с МЕТАДАННЫМИ
         context_parts = []
-        print("\n🔍 ТОП-5 после Reranker:")
-        for rank in ranks:
+        used_sources = {}  # {id: {"title": ..., "url": ...}}
+
+        print("\n🔍 Использованные документы:")
+        for i, rank in enumerate(ranks):
             doc_idx = rank["corpus_id"]
-            score = rank["score"]
-            pt = initial_points[doc_idx]
+            pt = unique_points[doc_idx]
 
-            # Логируем
-            chunk_type = pt.payload.get("chunk_type", "unknown")
-            print(f"Score: {score:.4f} | {chunk_type}")
+            # Данные источника
+            source_id = i + 1
+            title = pt.payload.get("title", "Документ")
+            url = pt.payload.get("url", "#")
+            content = pt.payload["page_content"]
 
-            context_parts.append(pt.payload["page_content"])
+            # Сохраняем уникальный источник
+            if url not in [s["url"] for s in used_sources.values()]:
+                used_sources[source_id] = {"title": title, "url": url}
+
+            print(f"[{source_id}] {title} (Score: {rank['score']:.4f})")
+
+            # Формируем блок контекста для LLM
+            # Мы явно пишем [Источник X], чтобы LLM могла ссылаться
+            context_parts.append(f"--- [Источник {source_id}: {title}] ---\n{content}")
 
         context_str = "\n\n".join(context_parts)
 
-        # --- ШАГ 4: Генерация (LLM) ---
+        # 4. Генерация
         system_prompt = (
             "Ты — ассистент приемной комиссии МФТИ. "
-            "Отвечай, используя ТОЛЬКО контекст.\n"
-            "Если вопрос про олимпиаду, ищи точное совпадение профиля в таблице.\n"
-            "Если профиля нет — льгот нет.\n"
-            "Если в ячейке пусто — льгот нет."
+            "Отвечай на вопрос, основываясь ИСКЛЮЧИТЕЛЬНО на контексте.\n"
+            "Каждый блок контекста начинается с [Источник N].\n"
+            "Если факты взяты из источника, старайся упоминать это (например: 'согласно Правилам приема...').\n"
+            "Если в таблицах нет нужного профиля олимпиады — пиши, что льгот нет."
+            f"Популярные вопросы и ответы на них:\n{prompt}"
         )
 
         messages = [
@@ -149,7 +135,23 @@ class SmartRAG:
 
         print(f"⏳ Генерация (Qwen)...")
         try:
-            response = await self.llm.ainvoke(messages)
-            return response.content
+            response_content = await self.llm.ainvoke(messages)
+            text_response = response_content.content
+
+            # === ФИНАЛЬНАЯ СБОРКА ОТВЕТА ===
+            # Добавляем список ссылок в конец
+            final_output = f"{text_response}\n\n**Источники:**\n"
+
+            # Собираем уникальные ссылки, которые реально попали в контекст
+            # (Можно усложнить и парсить ответ LLM на наличие ссылок [1], но пока просто выведем топ-релевантные)
+            unique_links = {}
+            for src in used_sources.values():
+                unique_links[src["url"]] = src["title"]
+
+            for url, title in unique_links.items():
+                final_output += f"- [{title}]({url})\n"
+
+            return final_output
+
         except Exception as e:
             return f"❌ Ошибка генерации: {e}"
