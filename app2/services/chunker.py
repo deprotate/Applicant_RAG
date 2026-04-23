@@ -4,7 +4,6 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 class ContextAwareChunker:
     def __init__(self, chunk_size: int = 1000, chunk_overlap: int = 200):
-        # Сплиттер для обычного текста
         self.text_splitter = RecursiveCharacterTextSplitter(
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
@@ -21,8 +20,7 @@ class ContextAwareChunker:
         if len(lines) < 3:
             return [f"{caption}\n{md_table}"] if caption else [md_table]
 
-        # 1. Выделяем шапку (обычно это первые 2 строки: заголовки + разделитель ---)
-        # Иногда шапка сложная (как у тебя), поэтому берем строки до первого разделителя |---|
+
         header_lines = []
         body_lines = []
         is_header = True

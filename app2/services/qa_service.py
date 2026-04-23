@@ -31,5 +31,5 @@ class QAService:
                 return None
             return content
         except Exception as e:
-            print(f"⚠️ Ошибка Fast QA: {e}")
+            print(f"Ошибка Fast QA: {e}")
             return None

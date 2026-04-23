@@ -21,7 +21,7 @@ app.add_middleware(
 
 
 # app.include_router(chat_router, prefix="/api/v1")
-app.include_router(router, prefix="/api/v1")
+app.include_router(router)
 
 if __name__ == "__main__":
     import uvicorn

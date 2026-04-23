@@ -30,7 +30,7 @@ from prompt import prompt
 lc_client_gpt5 = LC_OpenAI(
     openai_api_key=settings.openai_api_key,
     openai_api_base=settings.openai_api_base,
-    model_name="gpt-5-ca",
+    model_name="gpt-4o-ca",
     temperature=0.0,
 )
 rewriter: RunnableSequence = rewrite_prompt | lc_client_gpt5
