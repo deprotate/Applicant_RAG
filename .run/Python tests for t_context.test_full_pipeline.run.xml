@@ -1,6 +1,6 @@
 <component name="ProjectRunConfigurationManager">
   <configuration default="false" name="Python tests for t_context.test_full_pipeline" type="tests" factoryName="Autodetect" nameIsGenerated="true">
-    <module name="Applicant_RAG" />
+    <module name="applicant-rag" />
     <option name="ENV_FILES" value="" />
     <option name="INTERPRETER_OPTIONS" value="" />
     <option name="PARENT_ENVS" value="true" />
@@ -9,6 +9,8 @@
     <option name="IS_MODULE_SDK" value="true" />
     <option name="ADD_CONTENT_ROOTS" value="true" />
     <option name="ADD_SOURCE_ROOTS" value="true" />
+    <option name="RUN_TOOL" value="" />
+    <option name="RUN_AS_SCRIPT" value="" />
     <option name="_new_additionalArguments" value="&quot;&quot;" />
     <option name="_new_target" value="&quot;t_context.test_full_pipeline&quot;" />
     <option name="_new_targetType" value="&quot;PYTHON&quot;" />
